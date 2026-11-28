@@ -37,6 +37,7 @@ WM_NULL = 0x0000
 WM_KEYFIRST = 0x0100
 WM_KEYLAST = 0x0109
 VK_ESCAPE = 0x1B
+DWMWA_USE_IMMERSIVE_DARK_MODE = 20
 
 
 @dataclass(frozen=True)
@@ -88,6 +89,10 @@ class NativeWindowApi:
         self._bind("LoadImageW", [wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT, ctypes.c_int, ctypes.c_int, wintypes.UINT], wintypes.HANDLE)
         self._bind("SendMessageW", [wintypes.HWND, wintypes.UINT, ctypes.c_size_t, ctypes.c_ssize_t], ctypes.c_ssize_t)
         self._bind("DestroyIcon", [wintypes.HICON], wintypes.BOOL)
+        self.dwmapi = ctypes.WinDLL("dwmapi")
+        for function in (self.dwmapi.DwmGetWindowAttribute, self.dwmapi.DwmSetWindowAttribute):
+            function.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+            function.restype = wintypes.LONG
         self._icon = None
         self._keyboard_hook = None
         self._keyboard_callback = None
@@ -254,14 +259,29 @@ class NativeWindowApi:
         if not previous and error:
             raise ctypes.WinError(error)
 
-    def set_tool_owner(self, handle, owner_hwnd):
+    def set_view_owner(self, handle, owner_hwnd):
         self.validate(handle)
         if not self._belongs_to_gui_thread(owner_hwnd):
             raise RuntimeError("Invalid Qt owner window")
         self._set(handle.hwnd, GWLP_HWNDPARENT, owner_hwnd)
+        frame_styles = WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
+        self._set(handle.hwnd, GWL_STYLE,
+                  (self._get(handle.hwnd, GWL_STYLE) & ~frame_styles)
+                  | (self._get(owner_hwnd, GWL_STYLE) & frame_styles & ~WS_MINIMIZEBOX))
         self._set(handle.hwnd, GWL_EXSTYLE,
-                  (self._get(handle.hwnd, GWL_EXSTYLE) | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW)
-        self._set(handle.hwnd, GWL_STYLE, self._get(handle.hwnd, GWL_STYLE) & ~WS_SYSMENU)
+                  (self._get(handle.hwnd, GWL_EXSTYLE)
+                   & ~(WS_EX_TOOLWINDOW | WS_EX_APPWINDOW | FRAME_EX_STYLES))
+                  | (self._get(owner_hwnd, GWL_EXSTYLE) & FRAME_EX_STYLES))
+        # Read the Qt title bar's actual theme, including Qt's dark-mode setting.
+        dark_mode = wintypes.BOOL()
+        if self.dwmapi.DwmGetWindowAttribute(
+                owner_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE,
+                ctypes.byref(dark_mode), ctypes.sizeof(dark_mode)) >= 0:
+            result = self.dwmapi.DwmSetWindowAttribute(
+                handle.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE,
+                ctypes.byref(dark_mode), ctypes.sizeof(dark_mode))
+            if result < 0:
+                raise ctypes.WinError(result)
         self._refresh_frame(handle.hwnd)
 
     def set_icon(self, handle, path):

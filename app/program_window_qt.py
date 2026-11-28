@@ -305,6 +305,7 @@ class MachinePanelQt(QMainWindow):
 
         self.tabs.addTab(self.program_tab, "NC Program")
         self.tabs.addTab(self.digital_twin_tab, "Digital Twin")
+        self.tabs.setCurrentWidget(self.digital_twin_tab)
 
         self.tabs.currentChanged.connect(
             self.on_tab_changed

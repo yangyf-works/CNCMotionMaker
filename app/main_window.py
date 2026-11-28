@@ -31,7 +31,6 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.project_root = Path(root_path) if root_path else Path(__file__).resolve().parent.parent
         self.window_gap = 1
-        self.sub_window_width = 300
         self.window_w, self.window_h = 1000, 720
         self.window = None
         self.scene_view = None
@@ -234,7 +233,9 @@ class MainWindow(QMainWindow):
                 panel.hide()
             self.panel_visibility_button.setText("Show Panels")
         else:
+            rect = self.frameGeometry()
             for panel in self._panels_to_restore:
+                self._move_tool_panel_to_default(panel, rect)
                 panel.show()
             self._panels_to_restore = None
             self.panel_visibility_button.setText("Hide Panels")
@@ -272,14 +273,10 @@ class MainWindow(QMainWindow):
                 extra_window, default_camera_view={2: "front", 3: "right", 4: "top"}[view_no]
             )
             self.extra_scene_views.append(extra_scene_view)
-            close_button = gui.Button("×")
-            close_button.background_color = gui.Color(0.50, 0.08, 0.08, 1.0)
-            close_button.set_on_clicked(lambda w=extra_window: self._request_close_extra(w))
             extra_window.add_child(extra_scene_view.widget)
-            extra_window.add_child(close_button)
             extra_window.add_child(extra_scene_view.fixed_joint_label)
             extra_window.set_on_layout(
-                lambda _, w=extra_window, v=extra_scene_view, b=close_button: self._on_extra_layout(w, v, b)
+                lambda _, w=extra_window, v=extra_scene_view: self._on_extra_layout(w, v)
             )
             # add_view already loads the current model and restores shared markers.
             self.scene_manager.add_view(extra_scene_view)
@@ -287,7 +284,7 @@ class MainWindow(QMainWindow):
                 self._copy_joint_values(self.scene_view, extra_scene_view)
                 extra_scene_view.refresh_model(model_reset=True)
             handle = self.native_api.find_window(title)
-            self.native_api.set_tool_owner(handle, int(self.winId()))
+            self.native_api.set_view_owner(handle, int(self.winId()))
             self.native_api.set_icon(handle, self.project_root / "assets" / "icon.ico")
             extra_window.title = f"SubView {view_no - 1}"
             extra_window.set_needs_layout()
@@ -325,12 +322,11 @@ class MainWindow(QMainWindow):
         for source_node, target_node in zip(source, target):
             target_node.joint_value = source_node.joint_value
 
-    def _on_extra_layout(self, window, view, button):
+    def _on_extra_layout(self, window, view):
         rect = window.content_rect
         em = window.theme.font_size
-        size, margin = int(2 * em), int(0.5 * em)
+        margin = int(0.5 * em)
         view.widget.frame = rect
-        button.frame = gui.Rect(rect.x + rect.width - size - margin, rect.y + margin, size, size)
         view.fixed_joint_label.frame = gui.Rect(rect.x + margin, rect.y + margin, int(8 * em), int(2 * em))
 
     def _on_extra_native_close(self, window):
@@ -379,25 +375,28 @@ class MainWindow(QMainWindow):
         # On Windows Qt scales screen sizes, but keeps screen origins in native pixels.
         origin = screen.geometry().topLeft()
         scale = screen.devicePixelRatio()
-        gap, side, title_height, margin = self.window_gap, self.sub_window_width, 30, 40
+        gap, title_height, margin = self.window_gap, 30, 40
+        left_width = self.program_window.frameGeometry().width()
+        right_width = self.axis_window.frameGeometry().width()
+        panel_width = left_width + right_width
         available_width = area.width() - margin * 2
         available_height = area.height() - margin * 2
         layout_scale = min(
             1.0,
-            (available_width - side * 2 - gap * 2) / self.width(),
+            (available_width - panel_width - gap * 2) / self.width(),
             (available_height - title_height * 2 - gap) / (self.height() * 2),
         )
         main_width = max(self.minimumSizeHint().width(), int(self.width() * layout_scale))
         main_height = max(self.minimumSizeHint().height(), int(self.height() * layout_scale))
         total_height = min(available_height, main_height * 2 + title_height * 2 + gap)
-        x = area.x() + (area.width() - main_width) // 2
+        x = area.x() + (area.width() - main_width + left_width - right_width) // 2
         y = area.y() + (area.height() - total_height) // 2
         self.setGeometry(x, y, main_width, main_height)
         self._move_sub_window()
 
         # The main window and side panels can exceed a small monitor's work area.
         # Fit the extra-view row separately, leaving room for its native frame.
-        row_width = min(available_width, main_width + side * 2 + gap * 2)
+        row_width = min(available_width, main_width + panel_width + gap * 2)
         row_left = area.x() + (area.width() - row_width) // 2
         row_bottom = area.y() + area.height() - margin
         min_row_height = min(main_height, available_height, 80)
@@ -476,13 +475,17 @@ class MainWindow(QMainWindow):
         if self._panels_to_restore is not None:
             return
         rect = self.frameGeometry()
-        for panel, x in (
-            (self.axis_window, rect.right() + 1 + self.window_gap),
-            (self.program_window, rect.left() - self.sub_window_width - self.window_gap),
-        ):
+        for panel in (self.axis_window, self.program_window):
             if panel is not None:
-                panel.resize(self.sub_window_width, self.height())
-                panel.move(x, rect.top())
+                panel.resize(panel.width(), self.height())
+                self._move_tool_panel_to_default(panel, rect)
+
+    def _move_tool_panel_to_default(self, panel, rect):
+        if panel is self.axis_window:
+            x = rect.right() + 1 + self.window_gap
+        else:
+            x = rect.left() - panel.frameGeometry().width() - self.window_gap
+        panel.move(x, rect.top())
 
     def _on_native_close(self):
         if self._allow_native_close:
