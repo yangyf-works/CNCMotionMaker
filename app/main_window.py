@@ -4,19 +4,18 @@ import traceback
 from uuid import uuid4
 
 import open3d.visualization.gui as gui  # type: ignore
-from PySide6.QtCore import QEvent, QTimer, Qt
+from PySide6.QtCore import QEvent, QRect, QTimer, Qt
 from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import (
-    QApplication, QHBoxLayout, QLabel, QMainWindow, QPushButton, QSizePolicy,
-    QVBoxLayout, QWidget,
-)
+from PySide6.QtWidgets import QApplication, QHBoxLayout, QMainWindow, QWidget
 
 from app.scene_view import SceneView
 from app.control_panel import ControlPanel
 from app.axis_window import AxisControlWindowQt
 from app.program_window_qt import MachinePanelQt
 from app.scene_view_manager import SceneViewManager
-from app.native_window import NativeWindowApi
+from app.native_window import (
+    NativeWindowApi, WM_CANCELMODE, WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+)
 from app.open3d_host import Open3DHost
 from app.open3d_event_loop import Open3DEventLoop
 from core.model_builder import collect_all_joint_info
@@ -37,6 +36,8 @@ class MainWindow(QMainWindow):
         self.axis_window = None
         self.program_window = None
         self._panels_to_restore = None
+        self._viewport_buttons = ()
+        self._pressed_viewport_button = None
         self.native_api = None
         self.host = None
         self.extra_windows = []
@@ -72,21 +73,19 @@ class MainWindow(QMainWindow):
             layout = QHBoxLayout(central)
             layout.setContentsMargins(0, 0, 0, 0)
             layout.setSpacing(0)
-            viewport = QVBoxLayout()
-            viewport.setContentsMargins(0, 0, 0, 0)
-            viewport.setSpacing(0)
-            viewport.addWidget(self._create_viewport_toolbar(central))
-            self.host = Open3DHost(self.native_api, central)
+            self.host = Open3DHost(self.native_api, central, on_mouse=self._on_viewport_mouse)
             self.scene_view = SceneView(
                 self.window,
                 on_mouse_down=self.host.focus_renderer,
-                on_fixed_joint_label_changed=self.fixed_joint_label.setText,
             )
             self.scene_manager.add_view(self.scene_view)
             self.window.add_child(self.scene_view.widget)
+            self.fixed_joint_label = self.scene_view.fixed_joint_label
+            self.window.add_child(self.fixed_joint_label)
+            self._create_viewport_controls()
+            self.window.set_focus_widget(self.scene_view.widget)
             self.window.set_on_layout(self._on_layout)
-            viewport.addWidget(self.host, 1)
-            layout.addLayout(viewport, 1)
+            layout.addWidget(self.host, 1)
             self.control_panel = ControlPanel(
                 json_dir=json_dir or self.project_root / "JSON",
                 on_json_selected=self.on_json_selected,
@@ -142,6 +141,7 @@ class MainWindow(QMainWindow):
         self.window.set_needs_layout()
         self.scene_view.widget.force_redraw()
         self.event_loop.start()
+        self.control_panel.model_panel.restore_last_model()
 
     def changeEvent(self, event):
         super().changeEvent(event)
@@ -158,66 +158,63 @@ class MainWindow(QMainWindow):
         print(message)
         self.shutdown()
 
-    def _create_viewport_toolbar(self, parent):
-        # Keep the controls outside the native child so Qt receives their clicks.
-        toolbar = QWidget(parent)
-        toolbar.setObjectName("ViewportToolbar")
-        toolbar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
-        toolbar.setStyleSheet("""
-            QWidget#ViewportToolbar { background-color: black; }
-            QLabel { background-color: transparent; color: #ff991a;
-                     font-size: 10.5pt; font-weight: 600; }
-            QPushButton { color: #e0e0e0; border: 1px solid #606060; padding: 0;
-                          font-size: 10.5pt; font-weight: 600; }
-            QPushButton#TraceButton { background-color: #4d4d4d; }
-            QPushButton#TraceButton:hover { background-color: #666666; }
-            QPushButton#TraceButton:checked { background-color: #337fe6; }
-            QPushButton#TraceButton:checked:hover { background-color: #4592f2; }
-            QPushButton#AddViewButton { background-color: #267326; }
-            QPushButton#AddViewButton:hover { background-color: #328b32; }
-            QPushButton#AddViewButton:disabled { background-color: #303030; color: #808080; }
-            QPushButton#PanelVisibilityButton { background-color: #68458c; }
-            QPushButton#PanelVisibilityButton:hover { background-color: #7a549e; }
-        """)
-        layout = QHBoxLayout(toolbar)
-        layout.setContentsMargins(8, 8, 8, 4)
-        layout.setSpacing(8)
+    def _create_viewport_controls(self):
+        self.trajectory_button = gui.Button("Trace ON")
+        self.add_view_button = gui.Button("+ View")
+        self.add_view_button.background_color = gui.Color(0.15, 0.45, 0.15)
+        self.panel_visibility_button = gui.Button("Hide Panels")
+        self.panel_visibility_button.background_color = gui.Color(0.41, 0.27, 0.55)
+        self._viewport_buttons = (
+            (self.trajectory_button, 5.5,
+             lambda: self.event_loop.defer(self._on_trajectory_button_clicked)),
+            (self.add_view_button, 3.75, self._on_add_view_clicked),
+            (self.panel_visibility_button, 6.5,
+             lambda: self.event_loop.defer(self._toggle_tool_panels)),
+        )
+        for button, _width_em, callback in self._viewport_buttons:
+            button.horizontal_padding_em = 0.25
+            button.vertical_padding_em = 0.125
+            button.set_on_clicked(callback)
+            self.window.add_child(button)
 
-        self.fixed_joint_label = QLabel(toolbar)
-        self.fixed_joint_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.fixed_joint_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        layout.addWidget(self.fixed_joint_label, 1)
-
-        self.trajectory_button = QPushButton("Trace ON", toolbar)
-        self.trajectory_button.setObjectName("TraceButton")
-        self.trajectory_button.setCheckable(True)
-        self.trajectory_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.trajectory_button.setFixedSize(88, 28)
-        self.trajectory_button.clicked.connect(self._on_trajectory_button_clicked)
-        layout.addWidget(self.trajectory_button)
-
-        self.add_view_button = QPushButton("+ View", toolbar)
-        self.add_view_button.setObjectName("AddViewButton")
-        self.add_view_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.add_view_button.setFixedSize(60, 28)
-        self.add_view_button.clicked.connect(self._on_add_view_clicked)
-        layout.addWidget(self.add_view_button)
-
-        self.panel_visibility_button = QPushButton("Hide Panels", toolbar)
-        self.panel_visibility_button.setObjectName("PanelVisibilityButton")
-        self.panel_visibility_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.panel_visibility_button.setFixedSize(104, 28)
-        self.panel_visibility_button.clicked.connect(self._toggle_tool_panels)
-        layout.addWidget(self.panel_visibility_button)
-        return toolbar
+    def _on_viewport_mouse(self, message, x, y):
+        if (self._closing or message == WM_CANCELMODE
+                or QApplication.activePopupWidget() is not None):
+            self._pressed_viewport_button = None
+            return False
+        if message in (WM_LBUTTONDOWN, WM_LBUTTONDBLCLK):
+            self._pressed_viewport_button = None
+            for button, _width_em, callback in self._viewport_buttons:
+                frame = button.frame
+                bounds = QRect(frame.x, frame.y, frame.width, frame.height)
+                if button.visible and bounds.contains(x, y):
+                    self._pressed_viewport_button = (button, callback)
+                    self.host.focus_renderer()
+                    return True
+        elif message == WM_LBUTTONUP:
+            pressed = self._pressed_viewport_button
+            self._pressed_viewport_button = None
+            if pressed is not None:
+                button, callback = pressed
+                frame = button.frame
+                bounds = QRect(frame.x, frame.y, frame.width, frame.height)
+                if button.enabled and button.visible and bounds.contains(x, y):
+                    callback()
+                return True
+        return False
 
     def _on_trajectory_button_clicked(self):
         if not self._closing:
             self.scene_manager.toggle_trajectory()
 
     def _on_trajectory_state_changed(self, enabled):
-        self.trajectory_button.setChecked(enabled)
-        self.trajectory_button.setText("Trace ON" if enabled else "Trace OFF")
+        self.trajectory_button.text = "Trace ON" if enabled else "Trace OFF"
+        self.trajectory_button.background_color = (
+            gui.Color(51 / 255, 127 / 255, 230 / 255) if enabled
+            else gui.Color(77 / 255, 77 / 255, 77 / 255)
+        )
+        self.window.set_needs_layout()
+        self.window.post_redraw()
 
     def _toggle_tool_panels(self):
         if self._closing:
@@ -231,22 +228,51 @@ class MainWindow(QMainWindow):
             self._panels_to_restore = panels
             for panel in panels:
                 panel.hide()
-            self.panel_visibility_button.setText("Show Panels")
+            self.panel_visibility_button.text = "Show Panels"
         else:
             rect = self.frameGeometry()
             for panel in self._panels_to_restore:
                 self._move_tool_panel_to_default(panel, rect)
                 panel.show()
             self._panels_to_restore = None
-            self.panel_visibility_button.setText("Hide Panels")
+            self.panel_visibility_button.text = "Hide Panels"
+        self.window.set_needs_layout()
+        self.window.post_redraw()
 
-    def _on_layout(self, _):
-        self.scene_view.widget.frame = self.window.content_rect
+    def _on_layout(self, context):
+        rect = self.window.content_rect
+        self.scene_view.widget.frame = rect
+        em = context.theme.font_size
+        margin = gap = max(1, round(0.5 * em))
+        constraints = gui.Widget.Constraints()
+        sizes = [
+            button.calc_preferred_size(context, constraints)
+            for button, _width_em, _callback in self._viewport_buttons
+        ]
+        widths = [
+            max(round(width_em * em), size.width)
+            for (_button, width_em, _callback), size in zip(self._viewport_buttons, sizes)
+        ]
+        height = max(round(1.75 * em), max(size.height for size in sizes))
+        x = rect.x + rect.width - margin - sum(widths) - gap * (len(widths) - 1)
+        label_size = self.fixed_joint_label.calc_preferred_size(context, constraints)
+        label_y = rect.y + margin
+        if label_size.width > x - rect.x - margin - gap:
+            label_y += height + gap
+        self.fixed_joint_label.frame = gui.Rect(
+            rect.x + margin, label_y,
+            min(label_size.width, max(0, rect.width - margin * 2)), label_size.height,
+        )
+        for (button, _width_em, _callback), width in zip(self._viewport_buttons, widths):
+            button.frame = gui.Rect(x, rect.y + margin, width, height)
+            x += width + gap
 
     def _on_add_view_clicked(self):
-        if self._closing or not self.add_view_button.isEnabled():
+        if self._closing or not self.add_view_button.enabled:
             return
-        self.add_view_button.setEnabled(False)
+        self.add_view_button.enabled = False
+        self.add_view_button.background_color = gui.Color(0.19, 0.19, 0.19)
+        self.window.post_redraw()
         self.event_loop.defer(self._add_extra_view)
 
     def _get_next_view_no(self):
@@ -360,7 +386,12 @@ class MainWindow(QMainWindow):
             self._view_add_remove_btn_update()
 
     def _view_add_remove_btn_update(self):
-        self.add_view_button.setEnabled(not self._closing and len(self.extra_windows) < 3)
+        self.add_view_button.enabled = not self._closing and len(self.extra_windows) < 3
+        self.add_view_button.background_color = (
+            gui.Color(0.15, 0.45, 0.15) if self.add_view_button.enabled
+            else gui.Color(0.19, 0.19, 0.19)
+        )
+        self.window.post_redraw()
 
     def _arrange_open3d_windows(self):
         # Preserve the main/extra-view tiling, using logical Qt coordinates for
@@ -427,11 +458,13 @@ class MainWindow(QMainWindow):
             self.program_window.stop_all_processing()
             self.axis_window.stop_all_processing()
             self._last_program_position = None
-            self.scene_manager.load_json_model(json_path)
+            if not self.scene_manager.load_json_model(json_path):
+                return
             self.current_json_path = json_path
             joint_info = collect_all_joint_info(self.scene_view.roots)
             self.axis_window.set_axis_info(joint_info)
             self.program_window.update_axis_info(joint_info)
+            self.control_panel.model_panel.remember_model(json_path)
             QTimer.singleShot(0, self, self._focus_main_view)
         except Exception:
             traceback.print_exc()

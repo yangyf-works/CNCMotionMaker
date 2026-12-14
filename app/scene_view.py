@@ -126,7 +126,9 @@ class SceneView:
         self.trajectory_material.line_width = 1.0
 
         self.initial_camera_state = None
-        self._create_test_geometry()
+        axis = self._create_test_geometry()
+        self.fit_camera_to_model(axis)
+        self.save_initial_camera_state()
 
     def get_node_path(self, target_node):
         result = None
@@ -477,15 +479,15 @@ class SceneView:
         )
 
         self.geometry_names.add("axis")
-        self.fit_camera_to_model(axis)
-        self.save_initial_camera_state()
+        return axis
 
-    def _extract_json_marker_specs(self, data):
-        self.json_marker_specs = []
+    @staticmethod
+    def _extract_json_marker_specs(data):
+        specs = []
 
         definitions = data.get("definitions", {})
         if not isinstance(definitions, dict):
-            return
+            return specs
 
         for definition_name, definition in definitions.items():
             if not isinstance(definition, dict):
@@ -533,7 +535,7 @@ class SceneView:
                     )
                     continue
 
-                self.json_marker_specs.append(
+                specs.append(
                     {
                         "definition_name": str(definition_name),
                         "local_position": local_position.copy(),
@@ -542,6 +544,7 @@ class SceneView:
 
             # Prevent model_builder from trying defs["$marker"].
             definition["children"] = normal_children
+        return specs
 
     def get_json_marker_requests(self):
         if not self.json_marker_specs or not self.roots:
@@ -665,21 +668,29 @@ class SceneView:
 
     def load_json_model(self, json_path: Path,
         apply_fixed_joint=False,
-    ):
+    ) -> bool:
         try:
-            self.clear_selected_joint(
-                refresh=False,
-                notify=False,
-            )
-            
             with open(json_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
 
             # '$marker' is a reserved pseudo-child, not a normal definition ref.
             # Extract it before model_builder resolves children.
-            self._extract_json_marker_specs(data)
+            specs = self._extract_json_marker_specs(data)
+            roots, _ = build_geometry_list_from_model_json(data, str(json_path.parent))
+            camera = self._capture_camera_state()
+        except Exception:
+            traceback.print_exc()
+            return False
 
-            self._build_model_from_json(data, json_path)
+        previous = (self.roots, self.selected_joint, self.selected_joint_node,
+                    self.selected_joint_lock_T, self.initial_camera_state)
+        # Old marker paths and trajectory samples belong to the previous roots.
+        markers = self.markers
+        self.markers = {}
+        try:
+            self.roots = roots
+            # The manager clears trajectories once the new model loads successfully.
+            self.clear_selected_joint(refresh=False, notify=False)
             self.refresh_model()
             # メインビューだけ、JSON で指定された FIXED を適用する。
             if apply_fixed_joint:
@@ -696,9 +707,32 @@ class SceneView:
             bbox = self.get_scene_bbox()
             scene_size = np.linalg.norm(bbox.get_extent())
             self.marker_radius = scene_size * 0.008
+            self.json_marker_specs = specs
+            return True
 
         except Exception:
             traceback.print_exc()
+            (self.roots, self.selected_joint, self.selected_joint_node,
+             self.selected_joint_lock_T, self.initial_camera_state) = previous
+            try:
+                self._redraw_previous_model(camera)
+            except Exception:
+                traceback.print_exc()
+            return False
+        finally:
+            self.markers = markers
+
+    def _redraw_previous_model(self, camera):
+        self.update_fixed_joint_label()
+        self.clear_joint_axes()
+        if self.roots:
+            self.refresh_model()
+            self.rebuild_joint_axes()
+            self.set_joint_axes_visible(self.show_axis)
+        else:
+            self.clear_model_geometries()
+            self._create_test_geometry()
+        self._apply_camera_state(camera)
 
     def update_joint_axis_transforms(self):
         scene = self.widget.scene
@@ -781,14 +815,6 @@ class SceneView:
 
             self.joint_axis_labels.append(label)
 
-    def _build_model_from_json(self, data, json_path):
-        roots, geometry_list = build_geometry_list_from_model_json(
-            data,
-            str(json_path.parent)
-        )
-        self.roots = roots
-        return geometry_list
-    
     def _init_key_state(self):
         self.ctrl_down = False
         self.shift_down = False
@@ -1045,7 +1071,6 @@ class SceneView:
                     self.material
                 )
 
-                self.widget.scene.set_geometry_transform(name, display_T)
                 self.geometry_names.add(name)
                 self.model_geometries.append(
                     {
@@ -1054,6 +1079,7 @@ class SceneView:
                         "mesh": mesh,
                     }
                 )
+                self.widget.scene.set_geometry_transform(name, display_T)
 
         else:
             if not self.model_geometries:
@@ -1107,10 +1133,13 @@ class SceneView:
         )
 
     def save_initial_camera_state(self):
+        self.initial_camera_state = self._capture_camera_state()
+
+    def _capture_camera_state(self):
         camera = self.widget.scene.camera
         model = np.asarray(camera.get_model_matrix(), dtype=float)
 
-        self.initial_camera_state = {
+        return {
             "eye": model[:3, 3].copy(),
             "up": model[:3, 1].copy(),
             "center": np.asarray(
@@ -1123,11 +1152,10 @@ class SceneView:
         }
 
     def restore_initial_camera_state(self):
-        state = self.initial_camera_state
+        if self.initial_camera_state is not None:
+            self._apply_camera_state(self.initial_camera_state)
 
-        if state is None:
-            return
-
+    def _apply_camera_state(self, state):
         eye = state["eye"].copy()
         center = state["center"].copy()
         up = state["up"].copy()
@@ -2385,7 +2413,7 @@ class SceneView:
 
         self.update_fixed_joint_label()
 
-        if had_selection and self.on_trajectory_reference_changed is not None:
+        if notify and had_selection and self.on_trajectory_reference_changed is not None:
             self.on_trajectory_reference_changed()
 
         if refresh and had_selection and self.roots:

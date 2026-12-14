@@ -16,7 +16,7 @@ def get_app_root() -> Path:
 
 def get_JSON_path():
     if getattr(sys, "frozen", False):
-        return Path(sys._MEIPASS).parent / "JSON"
+        return Path(sys.executable).parent / "JSON"
     else:
         return get_app_root() / "JSON"
 

@@ -6,9 +6,10 @@ from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
 
 class Open3DHost(QWidget):
-    def __init__(self, native_api, parent=None):
+    def __init__(self, native_api, parent=None, on_mouse=None):
         super().__init__(parent)
         self.native_api = native_api
+        self.on_mouse = on_mouse
         self.handle = None
         self.foreign_window = None
         self.container = None
@@ -37,7 +38,9 @@ class Open3DHost(QWidget):
         self.native_api.verify_child(self.handle, int(self.container.winId()))
 
     def start_keyboard_routing(self):
-        self.native_api.route_keyboard(self.handle, int(self.window().winId()), self._is_main_popup)
+        self.native_api.route_keyboard(
+            self.handle, int(self.window().winId()), self._is_main_popup, self.on_mouse,
+        )
 
     def _is_main_popup(self, hwnd):
         popup = QApplication.activePopupWidget()

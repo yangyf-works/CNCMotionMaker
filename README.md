@@ -52,6 +52,20 @@ pip install -r requirements.txt
 
 python main.py
 ```
+
+## Settings
+
+The last successfully loaded JSON model is automatically restored on startup.
+
+Settings are saved in `%APPDATA%\CNCMotionMaker\settings.ini`.
+
+```ini
+[General]
+lastModel=5Axismodel.json
+```
+
+Delete `settings.ini` to reset the settings.
+
 ## License
 
 MIT License

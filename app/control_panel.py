@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import (
     QComboBox, QFrame, QGridLayout, QLabel, QPushButton,
     QScrollArea, QSizePolicy, QSplitter, QToolButton, QVBoxLayout, QWidget,
@@ -65,7 +65,9 @@ class ModelSelectionPanel(QWidget):
         self.on_json_selected = on_json_selected
         json_dir = Path(json_dir)
         json_dir.mkdir(parents=True, exist_ok=True)
-        self.json_files = sorted(json_dir.glob("*.json"))
+        self.json_files = sorted(p for p in json_dir.glob("*.json") if p.is_file())
+        self.settings = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
+                                  "CNCMotionMaker", "settings")
         self.setStyleSheet("""
             QComboBox {
                 combobox-popup: 0;
@@ -106,6 +108,18 @@ class ModelSelectionPanel(QWidget):
         self.load_button.clicked.connect(self._on_load_clicked)
         layout.addWidget(self.load_button)
         layout.addStretch()
+
+    def restore_last_model(self):
+        name = self.settings.value("lastModel", "")
+        for index, path in enumerate(self.json_files):
+            if path.name == name and path.is_file():
+                self.json_combo.setCurrentIndex(index)
+                self.on_json_selected(path)
+                return
+
+    def remember_model(self, path):
+        self.settings.setValue("lastModel", path.name)
+        self.settings.sync()
 
     def _on_load_clicked(self):
         index = self.json_combo.currentIndex()

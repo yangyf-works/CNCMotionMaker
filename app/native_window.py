@@ -36,6 +36,12 @@ PM_REMOVE = 1
 WM_NULL = 0x0000
 WM_KEYFIRST = 0x0100
 WM_KEYLAST = 0x0109
+WM_CANCELMODE = 0x001F
+WM_MOUSEMOVE = 0x0200
+WM_LBUTTONDOWN = 0x0201
+WM_LBUTTONUP = 0x0202
+WM_LBUTTONDBLCLK = 0x0203
+MK_LBUTTON = 0x0001
 VK_ESCAPE = 0x1B
 DWMWA_USE_IMMERSIVE_DARK_MODE = 20
 
@@ -84,6 +90,9 @@ class NativeWindowApi:
         self._bind("GetForegroundWindow", [], wintypes.HWND)
         self._bind("GetFocus", [], wintypes.HWND)
         self._bind("SetFocus", [wintypes.HWND], wintypes.HWND)
+        self._bind("SetCapture", [wintypes.HWND], wintypes.HWND)
+        self._bind("GetCapture", [], wintypes.HWND)
+        self._bind("ReleaseCapture", [], wintypes.BOOL)
         self._bind("SetWindowPos", [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT], wintypes.BOOL)
         self._bind("ShowWindow", [wintypes.HWND, ctypes.c_int], wintypes.BOOL)
         self._bind("LoadImageW", [wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT, ctypes.c_int, ctypes.c_int, wintypes.UINT], wintypes.HANDLE)
@@ -97,6 +106,7 @@ class NativeWindowApi:
         self._keyboard_hook = None
         self._keyboard_callback = None
         self._keyboard_target = None
+        self._overlay_mouse_down = False
 
     def _bind(self, name, args, result):
         function = getattr(self.user32, name)
@@ -206,7 +216,7 @@ class NativeWindowApi:
     def is_foreground_window(self, hwnd):
         return self.user32.GetForegroundWindow() == hwnd
 
-    def route_keyboard(self, handle, main_hwnd, is_main_popup):
+    def route_keyboard(self, handle, main_hwnd, is_main_popup, on_mouse=None):
         if self._keyboard_hook is not None:
             raise RuntimeError("Open3D keyboard routing is already installed")
         self.validate(handle)
@@ -218,6 +228,9 @@ class NativeWindowApi:
             if code == HC_ACTION and flags == PM_REMOVE and target is not None:
                 try:
                     message = ctypes.cast(address, ctypes.POINTER(wintypes.MSG)).contents
+                    if (on_mouse is not None and message.hWnd == target
+                            and self._route_overlay_mouse(message, on_mouse)):
+                        message.message = WM_NULL
                     if WM_KEYFIRST <= message.message <= WM_KEYLAST and message.hWnd:
                         root = self.user32.GetAncestor(message.hWnd, GA_ROOT)
                         if root == main_hwnd or (root and is_main_popup(root)):
@@ -240,7 +253,37 @@ class NativeWindowApi:
         self._keyboard_callback = route
         self._keyboard_target = handle.hwnd
 
+    def _route_overlay_mouse(self, message, on_mouse):
+        target = self._keyboard_target
+        if self._overlay_mouse_down and self.user32.GetCapture() != target:
+            self._overlay_mouse_down = False
+            on_mouse(WM_CANCELMODE, 0, 0)
+        if message.message == WM_MOUSEMOVE:
+            if self._overlay_mouse_down and not (message.wParam & MK_LBUTTON):
+                self._overlay_mouse_down = False
+                on_mouse(WM_CANCELMODE, 0, 0)
+                self.user32.ReleaseCapture()
+            return self._overlay_mouse_down
+        if message.message not in (WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP):
+            return False
+        # Coordinates are signed client-area device pixels, matching Open3D frames.
+        x = ctypes.c_short(message.lParam & 0xFFFF).value
+        y = ctypes.c_short((message.lParam >> 16) & 0xFFFF).value
+        handled = on_mouse(message.message, x, y)
+        if handled and message.message in (WM_LBUTTONDOWN, WM_LBUTTONDBLCLK):
+            self.user32.SetCapture(target)
+            self._overlay_mouse_down = True
+        elif message.message == WM_LBUTTONUP and self._overlay_mouse_down:
+            self._overlay_mouse_down = False
+            if self.user32.GetCapture() == target:
+                self.user32.ReleaseCapture()
+            handled = True
+        return handled
+
     def stop_keyboard_routing(self):
+        if self._overlay_mouse_down and self.user32.GetCapture() == self._keyboard_target:
+            self.user32.ReleaseCapture()
+        self._overlay_mouse_down = False
         self._keyboard_target = None
         if self._keyboard_hook is not None:
             if not self.user32.UnhookWindowsHookEx(self._keyboard_hook):

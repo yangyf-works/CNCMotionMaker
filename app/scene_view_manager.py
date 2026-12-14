@@ -354,18 +354,19 @@ class SceneViewManager:
     def sub_view_count(self):
         return max(0, len(self.views) - 1)
 
-    def load_json_model(self, json_path):
+    def load_json_model(self, json_path) -> bool:
+        if not self.views:
+            return False
+
+        main_view = self.views[0]
+        if not main_view.load_json_model(json_path, apply_fixed_joint=True):
+            return False
+
         self.markers.clear()
         self.next_marker_id = 0
         self.last_trajectory_sample_time = 0.0
-        self.current_json_path = json_path
-
-        if not self.views:
-            return
-
-        main_view = self.views[0]
         main_view.clear_markers()
-        main_view.load_json_model(json_path, apply_fixed_joint=True)
+        self.current_json_path = json_path
         main_view.widget.force_redraw()
 
         for request in main_view.get_json_marker_requests():
@@ -381,8 +382,9 @@ class SceneViewManager:
                 if v not in self.views:
                     return
 
+                if not v.load_json_model(path):
+                    return
                 v.clear_markers()
-                v.load_json_model(path)
 
                 for marker in self.markers:
                     v.add_marker(marker)
@@ -394,6 +396,8 @@ class SceneViewManager:
                 view.window,
                 update_view
             )
+
+        return True
 
     def set_joint_value_by_name(self, axis_name, value):
         model_reset = False
